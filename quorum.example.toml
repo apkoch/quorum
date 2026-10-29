@@ -28,20 +28,22 @@ output_per_mtok = 0
 author = "a"
 reviewers = ["b"]
 max_rounds = 3
+turns = 6                         # calls per draft or review, searches included
 
 [implement]
 author = "a"
 max_attempts = 3
+turns = 6
 
 [review]                          # the implementer makes the fixes
 reviewers = ["b", "a"]            # a reviews its own diff cold, beside b
 max_rounds = 3
+turns = 10                        # review looks wider, so it gets more
 
 [scope]
 max_files = 4                     # bigger plans are refused
 module_depth = 2                  # src/pkg/x.py and src/pkg/y.py share a module; src/other doesn't
 test_dirs = ["tests"]             # exempt from the module check
-context_tokens = 24000            # the most file content any phase is handed
 
 [ci]
 command = ["python", "-m", "pytest", "-q"]   # pytest; name no test paths here (use testpaths)

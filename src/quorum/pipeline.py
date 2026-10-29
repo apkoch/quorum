@@ -1,5 +1,7 @@
 """Issue in, pull request out.
 
+Every model finds the code it needs with read-only search tools, within a per-phase turn cap.
+
 1. Plan: one model drafts, a different model reviews, until neither raises a P1 (or rounds run
    out). Mechanical checks run first, and cost nothing. The plan phase has its own, smaller cap.
 2. Human gate: a person approves, revises or rejects the plan, seeing any open findings.
@@ -20,10 +22,11 @@ from quorum import prompts
 from quorum.budget import Budget
 from quorum.ci import CiResult, run_ci
 from quorum.config import Settings
-from quorum.context import Plan, check_plan, pack, seed, tracked_files
 from quorum.gates import Gate
-from quorum.llm import MalformedReply, Model, extract_json
+from quorum.llm import MalformedReply, Message, Model, assistant_turn, extract_json
+from quorum.plan import Plan, check_plan, tracked_files
 from quorum.review import Finding, Outcome, blocking, converge, parse_findings, render
+from quorum.tools import SPECS, Toolbox
 from quorum.workspace import Issue, Workspace
 
 
@@ -70,6 +73,10 @@ def show(event: dict) -> str:
             f"{phase} {event['model']:<6} {event['input_tokens']:>7,} in"
             f" {event['output_tokens']:>6,} out  ${event['usd']:.4f}"
         )
+    if kind == "tool":
+        args = ", ".join(str(v) for v in event["arguments"].values())
+        missed = "  MISSED" if event["missed"] else ""
+        return f"{phase} {event['model']:<6} {'':>7}  → {event['name']}({args}){missed}"
     if kind == "round":
         found = event["findings"]
         lines = "".join(f"\n{'':10}  {f}" for f in found)
@@ -112,6 +119,7 @@ class Result:
     ci: list[CiResult]
     code_review: Outcome[None]
     diff: str
+    searches: dict[str, list[int]]  # phase → [tool calls, misses]
 
 
 class Orchestrator:
@@ -131,28 +139,59 @@ class Orchestrator:
         )
         self.ci_runs: list[CiResult] = []
         self.attempts = 0
+        self.tools = Toolbox(workspace.path)
+        self.searches: dict[str, list[int]] = {}
 
-    def ask(self, phase: str, model: str, system: str, user: str) -> str:
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        tokens = sum(len(m["content"]) for m in messages) // 3 + 1
-        self.budget.reserve(phase, model, tokens, self.s.max_output_tokens)
-        reply = self.models[model].complete(messages, self.s.max_output_tokens)
-        cost = self.budget.charge(phase, model, reply.usage)
-        self.log(
-            phase,
-            "call",
-            model=model,
-            input_tokens=reply.usage.input_tokens,
-            output_tokens=reply.usage.output_tokens,
-            usd=round(cost, 6),
-        )
-        return reply.text
+    def ask(self, phase: str, model: str, prompt: str, user: str, turns: int) -> str:
+        """A conversation of up to `turns` calls: the model may search before it answers, and
+        the last call offers no tools, so it has to."""
+        system = prompts.system(prompt, turns)
+        messages: list[Message] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        for turn in range(1, turns + 1):
+            last = turn == turns
+            if last and turn > 1:
+                messages.append({"role": "user", "content": "No turns left: answer now."})
+            tokens = len(json.dumps(messages)) // 3 + 1 + (0 if last else 600)  # 600: tool specs
+            self.budget.reserve(phase, model, tokens, self.s.max_output_tokens)
+            reply = self.models[model].complete(
+                messages, self.s.max_output_tokens, None if last else SPECS
+            )
+            cost = self.budget.charge(phase, model, reply.usage)
+            self.log(
+                phase,
+                "call",
+                model=model,
+                input_tokens=reply.usage.input_tokens,
+                output_tokens=reply.usage.output_tokens,
+                usd=round(cost, 6),
+            )
+            if not reply.tool_calls or last:
+                return reply.text
+            messages.append(assistant_turn(reply))
+            for call in reply.tool_calls:
+                output, missed = self.tools.run(call)
+                stats = self.searches.setdefault(phase, [0, 0])
+                stats[0] += 1
+                stats[1] += missed
+                self.log(
+                    phase,
+                    "tool",
+                    model=model,
+                    name=call.name,
+                    arguments=call.arguments,
+                    missed=missed,
+                )
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
+        raise AssertionError("unreachable: the last turn always answers")
 
-    def review_by(self, phase: str, model: str, system: str, request: str) -> list[Finding]:
+    def review_by(self, phase: str, model: str, prompt: str, request: str, turns: int):
         """One reviewer's findings. An unreadable review gets one retry, then counts as a P1."""
         for _ in range(2):
             try:
-                return parse_findings(self.ask(phase, model, system, request), model)
+                return parse_findings(self.ask(phase, model, prompt, request, turns), model)
             except MalformedReply as e:
                 error = str(e)
         return [Finding("P1", f"{model}'s review could not be read", error, None, "check")]
@@ -164,44 +203,44 @@ class Orchestrator:
         code_review = self.code_review(issue, plan)
         diff = self.ws.diff()
         self.ws.commit(f"{issue.title}\n\nPlanned, written and reviewed by quorum.")
-        return Result(plan, plan_review, self.attempts, self.ci_runs, code_review, diff)
+        return Result(
+            plan, plan_review, self.attempts, self.ci_runs, code_review, diff, self.searches
+        )
 
     # 1. Plan
 
     def plan(self, issue: Issue) -> Outcome[Plan]:
         tracked = tracked_files(self.ws.path)
-        start = seed(self.ws.path, issue.body, tracked, self.s.context_tokens)
-        author = self.s.plan.author
+        author, turns = self.s.plan.author, self.s.plan.turns
 
         def checks(plan: Plan) -> list[Finding]:
             return check_plan(
                 plan,
-                self.ws.path,
                 tracked,
                 max_files=self.s.max_files,
                 module_depth=self.s.module_depth,
                 test_dirs=self.s.test_dirs,
-                context_tokens=self.s.context_tokens,
             )
 
         def review(plan: Plan, number: int) -> list[Finding]:
             found = checks(plan)
             if not blocking(found):  # the free checks come first; a paid review only if they pass
-                request = prompts.plan_review_request(issue, plan, pack(self.ws.path, plan.paths))
+                request = prompts.plan_review_request(issue, plan)
                 for reviewer in self.s.plan.reviewers:
                     if reviewer != author:
-                        found += self.review_by("plan", reviewer, prompts.PLAN_REVIEWER, request)
+                        found += self.review_by(
+                            "plan", reviewer, prompts.PLAN_REVIEWER, request, turns
+                        )
             self.log("plan", "round", round=number, findings=[f.line() for f in found])
             return found
 
         def revise(plan: Plan, found: list[Finding]) -> Plan:
-            request = prompts.plan_revision(issue, tracked, start, plan, found)
-            return parse_plan(self.ask("plan", author, prompts.PLANNER, request))
+            request = prompts.plan_revision(issue, plan, found)
+            return parse_plan(self.ask("plan", author, prompts.PLANNER, request, turns))
 
         self.checks, self.revise_plan = checks, revise
-        first = parse_plan(
-            self.ask("plan", author, prompts.PLANNER, prompts.plan_request(issue, tracked, start))
-        )
+        request = prompts.issue_text(issue)
+        first = parse_plan(self.ask("plan", author, prompts.PLANNER, request, turns))
         return converge(first, review, revise, self.s.plan.max_rounds)
 
     # 2. Human gate
@@ -229,9 +268,10 @@ class Orchestrator:
     def implement(self, issue: Issue, plan: Plan, phase: str, feedback: str) -> None:
         for _ in range(self.s.max_attempts):
             self.attempts += 1
-            files = pack(self.ws.path, plan.paths)
-            request = prompts.implement_request(issue, plan, files, feedback)
-            reply = self.ask(phase, self.s.implementer, prompts.IMPLEMENTER, request)
+            request = prompts.implement_request(issue, plan, feedback)
+            reply = self.ask(
+                phase, self.s.implementer, prompts.IMPLEMENTER, request, self.s.implement_turns
+            )
             try:
                 self.ws.write(parse_edits(reply, plan.paths))
             except MalformedReply as e:
@@ -250,12 +290,12 @@ class Orchestrator:
 
     def code_review(self, issue: Issue, plan: Plan) -> Outcome[None]:
         def review(_: None, number: int) -> list[Finding]:
-            request = prompts.code_review_request(
-                issue, plan, self.ws.diff(), pack(self.ws.path, plan.paths)
-            )
+            request = prompts.code_review_request(issue, plan, self.ws.diff())
             found: list[Finding] = []
             for reviewer in self.s.review.reviewers:
-                found += self.review_by("review", reviewer, prompts.CODE_REVIEWER, request)
+                found += self.review_by(
+                    "review", reviewer, prompts.CODE_REVIEWER, request, self.s.review.turns
+                )
             self.log("review", "round", round=number, findings=[f.line() for f in found])
             return found
 
@@ -287,8 +327,15 @@ def describe(issue: Issue, result: Result, budget: Budget, settings: Settings) -
     review_who = f"reviewed by {', '.join(settings.review.reviewers)}"
     lines.append(f"- Code review: {agreement(result.code_review, review_who)}")
     lines += ["", "## Open findings", "", render(result.code_review.open), "", "## Cost", ""]
-    lines += ["| Phase | USD |", "|---|---|"]
-    lines += [f"| {phase} | {usd:.4f} |" for phase, usd in budget.spent.items()]
-    lines.append(f"| **total** | **{budget.total_spent:.4f}** of {settings.total_usd:.2f} |")
+    lines += ["| Phase | USD | Searches | Missed |", "|---|---|---|---|"]
+    for phase, usd in budget.spent.items():
+        calls, misses = result.searches.get(phase, [0, 0])
+        lines.append(f"| {phase} | {usd:.4f} | {calls} | {misses} |")
+    total_calls = sum(c for c, _ in result.searches.values())
+    total_misses = sum(m for _, m in result.searches.values())
+    lines.append(
+        f"| **total** | **{budget.total_spent:.4f}** of {settings.total_usd:.2f}"
+        f" | {total_calls} | {total_misses} |"
+    )
     lines += ["", "quorum never merges. That call is yours."]
     return "\n".join(lines).strip() + "\n"

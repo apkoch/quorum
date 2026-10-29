@@ -2,7 +2,8 @@
 request description. The tests and git operations are real; only the model replies are canned.
 
 What happens along the way:
-- the first plan names a file that doesn't exist, and the free checks send it back;
+- the planner searches for the code, missing once on a guessed path, and finds it;
+- its first plan names a test file that doesn't exist, and the free checks send it back;
 - the revised plan is reviewed by the other model, which raises only a nit, so they agree;
 - the first test run hits a known-flaky test, which is rerun alone, and passes;
 - code review finds the fix trims only one end of the slug (a P1), so it's fixed and re-tested;
@@ -16,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 from quorum import config, gates
-from quorum.llm import Scripted
+from quorum.llm import Scripted, ToolCall
 from quorum.pipeline import Log, Orchestrator, describe
 from quorum.workspace import Issue, Workspace
 
@@ -26,8 +27,7 @@ ISSUE = Issue(
     7,
     "slugify leaves repeated and trailing hyphens",
     'slugify("Hello, World!") returns "hello--world-". Runs of punctuation and spaces should '
-    "become one hyphen, and a slug should never start or end with one.\n\n"
-    "The code is in slugkit/slugify.py.",
+    "become one hyphen, and a slug should never start or end with one.",
 )
 
 
@@ -84,24 +84,35 @@ def edits(strip: str, extra_test: str = "") -> str:
 
 
 FILES = ["slugkit/slugify.py", "tests/test_slugify.py"]
+
+
+def tools(*calls: tuple[str, dict]) -> tuple[ToolCall, ...]:
+    return tuple(ToolCall(name, args) for name, args in calls)
+
+
 NIT = (
     "P3",
     "Say what an all-punctuation title becomes",
     'slugify("!!!") will return "". Worth a line in the docstring.',
 )
-ALPHA = [
-    plan(["slugkit/text.py", "tests/test_slugify.py"]),  # a file that doesn't exist
-    plan(FILES),
-    edits("rstrip"),  # trims only the end
-    findings(),  # alpha, reviewing its own diff cold, misses it
-    edits(
-        "strip",
-        '\n\ndef test_trims_the_start():\n    assert slugify("¡Hola!") == "hola"\n',
-    ),
-    findings(),
+
+# Each phase's script: the tool turns a model takes, then its answer.
+PLAN_FIRST = [  # alpha guesses a src/ layout, recovers, then guesses the test file's name
+    tools(("read_file", {"path": "src/slugkit/slugify.py"})),
+    tools(("read_file", {"path": "slugkit/slugify.py"})),
+    plan(["slugkit/slugify.py", "tests/test_slug.py"]),
 ]
-BETA = [
-    findings(NIT),
+PLAN_REVISED = [tools(("list_files", {"path": "tests"})), plan(FILES)]
+PLAN_REVIEW = [tools(("read_file", {"path": "slugkit/slugify.py"})), findings(NIT)]
+IMPLEMENT = [
+    tools(
+        ("read_file", {"path": "slugkit/slugify.py"}),
+        ("read_file", {"path": "tests/test_slugify.py"}),
+    ),
+    edits("rstrip"),  # trims only the end
+]
+REVIEW_1_BETA = [
+    tools(("search", {"pattern": "slugify\\("})),
     findings(
         (
             "P1",
@@ -110,8 +121,17 @@ BETA = [
             "should never start with a hyphen either, and no test covers it.",
         )
     ),
-    findings(NIT),
 ]
+REVIEW_1_ALPHA = [findings()]  # alpha, reviewing its own diff, misses it
+FIX = [
+    tools(("read_file", {"path": "tests/test_slugify.py"})),
+    edits("strip", '\n\ndef test_trims_the_start():\n    assert slugify("¡Hola!") == "hola"\n'),
+]
+REVIEW_2_BETA = [findings(NIT)]
+REVIEW_2_ALPHA = [findings()]
+
+ALPHA = [*PLAN_FIRST, *PLAN_REVISED, *IMPLEMENT, *REVIEW_1_ALPHA, *FIX, *REVIEW_2_ALPHA]
+BETA = [*PLAN_REVIEW, *REVIEW_1_BETA, *REVIEW_2_BETA]
 
 
 def sample_repo(parent: Path) -> Path:

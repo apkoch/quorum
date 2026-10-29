@@ -28,6 +28,7 @@ class Loop:
     author: str
     reviewers: tuple[str, ...]
     max_rounds: int
+    turns: int  # model calls per draft or review: each may search the code before answering
 
 
 @dataclass(frozen=True)
@@ -38,11 +39,11 @@ class Settings:
     plan: Loop
     implementer: str
     max_attempts: int
+    implement_turns: int
     review: Loop  # its author is the implementer, who makes the fixes
     max_files: int
     module_depth: int
     test_dirs: tuple[str, ...]
-    context_tokens: int
     max_output_tokens: int
     test_command: tuple[str, ...]
     flaky: frozenset[str]
@@ -57,14 +58,14 @@ def resolve_command(command: list[str]) -> tuple[str, ...]:
     return tuple(command)
 
 
-def loop(raw: dict, author: str, models: dict[str, ModelSpec], where: str) -> Loop:
+def loop(raw: dict, author: str, models: dict[str, ModelSpec], where: str, turns: int) -> Loop:
     reviewers = tuple(raw["reviewers"])
     for name in (author, *reviewers):
         if name not in models:
             raise ConfigError(f"[{where}] names model {name!r}, which is not under [models]")
     if not reviewers or set(reviewers) == {author}:
         raise ConfigError(f"[{where}] needs a reviewer that is a different model from the author")
-    return Loop(author, reviewers, int(raw.get("max_rounds", 3)))
+    return Loop(author, reviewers, int(raw.get("max_rounds", 3)), int(raw.get("turns", turns)))
 
 
 def load(path: Path) -> Settings:
@@ -99,14 +100,14 @@ def load(path: Path) -> Settings:
             models=models,
             total_usd=float(budget["total_usd"]),
             plan_usd=float(budget["plan_usd"]),
-            plan=loop(plan, plan["author"], models, "plan"),
+            plan=loop(plan, plan["author"], models, "plan", turns=6),
             implementer=implement["author"],
             max_attempts=int(implement.get("max_attempts", 3)),
-            review=loop(review, implement["author"], models, "review"),
+            implement_turns=int(implement.get("turns", 6)),
+            review=loop(review, implement["author"], models, "review", turns=10),
             max_files=int(scope.get("max_files", 4)),
             module_depth=int(scope.get("module_depth", 2)),
             test_dirs=tuple(scope.get("test_dirs", ["tests"])),
-            context_tokens=int(scope.get("context_tokens", 24_000)),
             max_output_tokens=int(raw.get("max_output_tokens", 8_000)),
             test_command=resolve_command(ci["command"]),
             flaky=frozenset(ci.get("flaky", [])),

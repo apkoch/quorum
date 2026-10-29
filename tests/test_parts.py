@@ -7,9 +7,10 @@ import pytest
 from quorum.budget import Budget, BudgetExceeded, Price
 from quorum.ci import run_ci
 from quorum.config import ConfigError, load, resolve_command
-from quorum.context import Plan, check_plan, tracked_files
-from quorum.llm import MalformedReply, Usage, extract_json
+from quorum.llm import MalformedReply, ToolCall, Usage, extract_json
+from quorum.plan import Plan, check_plan, tracked_files
 from quorum.review import Finding, converge, parse_findings
+from quorum.tools import Toolbox
 
 PRICES = {"m": Price(input_per_mtok=1.0, output_per_mtok=10.0)}
 
@@ -61,9 +62,8 @@ def plan(modify=(), create=()) -> Plan:
 
 
 def checks(repo: Path, p: Plan, **limits) -> list[str]:
-    options = dict(max_files=4, module_depth=2, test_dirs=("tests",), context_tokens=24_000)
-    found = check_plan(p, repo, tracked_files(repo), **{**options, **limits})
-    return [f.title for f in found]
+    options = dict(max_files=4, module_depth=2, test_dirs=("tests",))
+    return [f.title for f in check_plan(p, tracked_files(repo), **{**options, **limits})]
 
 
 def test_plan_checks_catch_missing_files_and_oversized_plans(repo: Path):
@@ -72,12 +72,7 @@ def test_plan_checks_catch_missing_files_and_oversized_plans(repo: Path):
         "the plan modifies slugkit/text.py, which does not exist"
     ]
     assert checks(repo, plan(["slugkit/slugify.py"], ["slugkit/a.py", "slugkit/b.py"]), max_files=2)
-    assert (
-        checks(repo, plan(create=["../outside.py"]))[0] == "../outside.py is outside the repository"
-    )
-    assert checks(repo, plan(["slugkit/slugify.py"]), context_tokens=10)[0].startswith(
-        "the plan's files come to"
-    )
+    assert checks(repo, plan(create=["../x.py"]))[0] == "../x.py is outside the repository"
 
 
 def test_plans_may_not_cross_modules_but_tests_are_exempt(repo: Path):
@@ -85,6 +80,22 @@ def test_plans_may_not_cross_modules_but_tests_are_exempt(repo: Path):
     assert checks(repo, plan(["slugkit/slugify.py"], ["tools/report.py"])) == [
         "the plan crosses module boundaries: slugkit, tools"
     ]
+
+
+def test_a_missed_path_is_counted_and_answered_with_the_nearest_real_ones(repo: Path):
+    box = Toolbox(repo)
+    out, missed = box.run(ToolCall("read_file", {"path": "src/slugkit/slugify.py"}))
+    assert missed and out == "No file src/slugkit/slugify.py. Closest: slugkit/slugify.py."
+    out, missed = box.run(ToolCall("list_files", {"path": "test"}))
+    assert missed and "Closest: tests" in out
+    out, missed = box.run(ToolCall("search", {"pattern": "def slugify"}))
+    assert not missed and out.startswith("slugkit/slugify.py:4:def slugify")
+    assert (box.calls, box.misses) == (3, 2)
+
+
+def test_tools_stay_inside_the_repository(repo: Path):
+    out, missed = Toolbox(repo).run(ToolCall("read_file", {"path": "../../etc/passwd"}))
+    assert missed and "outside the repository" in out
 
 
 def write_tests(repo: Path, body: str) -> None:

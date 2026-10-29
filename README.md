@@ -55,7 +55,11 @@ flowchart LR
 4. **Code review.** The models review the diff until a round has no P1. Every fix goes back
    through the tests first.
 5. **Pull request.** The description lists the plan, how many rounds each loop took, which
-   findings are still open, and what each phase cost. quorum never merges.
+   findings are still open, and each phase's cost, searches and missed lookups. quorum never
+   merges.
+
+In every phase the models find the code themselves, with read-only tools (`list_files`,
+`read_file`, `search`), within a cap on turns.
 
 Try it without an API key. The model replies are scripted, but the git operations and test runs
 are real:
@@ -65,24 +69,25 @@ uv sync && uv run quorum demo
 ```
 
 ```text
-plan      alpha      367 in    133 out  $0.0005
+plan      alpha           → read_file(src/slugkit/slugify.py)  MISSED
+plan      alpha           → read_file(slugkit/slugify.py)
+plan      alpha      559 in    133 out  $0.0006
 plan      round 1: 1 finding
-            [P1] the plan modifies slugkit/text.py, which does not exist (from check)
-plan      alpha      564 in    134 out  $0.0006
-plan      beta       526 in     66 out  $0.0010
+            [P1] the plan modifies tests/test_slug.py, which does not exist (from check)
+plan      alpha           → list_files(tests)
+plan      alpha      595 in    134 out  $0.0007
+plan      beta            → read_file(slugkit/slugify.py)
 plan      round 2: 1 finding
             [P3] Say what an all-punctuation title becomes (from beta)
 gate      approve
-implement alpha      460 in    199 out  $0.0007
+implement alpha           → read_file(slugkit/slugify.py)
+implement alpha           → read_file(tests/test_slugify.py)
 implement tests passed (known-flaky reruns: tests/test_lookup.py::test_remote_lookup)
-review    beta       853 in     91 out  $0.0016
-review    alpha      853 in      6 out  $0.0005
+review    beta            → search(slugify\()
 review    round 1: 1 finding
             [P1] Leading hyphens survive (from beta)
-review    alpha      584 in    226 out  $0.0008
+review    alpha           → read_file(tests/test_slugify.py)
 review    tests passed
-review    beta       900 in     66 out  $0.0015
-review    alpha      900 in      6 out  $0.0006
 review    round 2: 1 finding
             [P3] Say what an all-punctuation title becomes (from beta)
 ```
@@ -112,23 +117,26 @@ The last round is never followed by a revision, because nothing would review it.
 ### Free checks before paid review
 
 Some plan problems need no model to spot: a plan that modifies a file that doesn't exist,
-touches more files than the limit, crosses a module boundary, or names more code than fits in
-the context budget. These checks cost no tokens and run before any reviewer is called, so a bad
-plan goes straight back to its author. ([`context.py`](src/quorum/context.py))
+touches more files than the limit, or crosses a module boundary. These checks cost no tokens and run before any reviewer is called, so a bad
+plan goes straight back to its author. ([`plan.py`](src/quorum/plan.py))
 
-### The orchestrator hands over the files; the models don't go looking
+### The models search for the code themselves, on a turn budget
 
-This was the hardest problem. Left to find files themselves, the models often **searched for
-files that didn't exist, or looked in the wrong directories**, spending turns and budget. The
-review loops suffered most: they get more turns, and they need to look at how a change affects
-the code around it.
+The hardest problem was getting the right files in front of the models without blowing the
+context budget. There were two options: pass the full files in during planning and hand them on
+to every later phase, or let each phase find files on the machine itself. I went with search.
 
-The choice was between letting each phase find files on the machine, and passing the full files
-in during planning and handing them on to each later phase. quorum does the second. The planner
-sees the repository's file list (so it can't invent paths) and any files the issue names. Once
-the plan names its files, the orchestrator reads them and gives the same bundle to every later
-phase. That also limits what a plan can be: one that needs many files or crosses modules is
-refused.
+Each phase gets three read-only tools, confined to the run's worktree: list a directory, read a
+file, search the code. The models decide what to look at, so the reviewers can follow a change
+out to its callers instead of seeing only the files the plan named. That matters most in the
+review loops, which get more turns (10 against 6) because they have to look further.
+
+The cost of search is the turns it wastes. The models often **asked for files that didn't
+exist, or searched the wrong directories**, spending turns and budget. In this rewrite every lookup is
+logged, a miss is counted per phase and reported in the pull request, and a miss answers with
+the nearest real paths rather than a bare "not found". The plan phase also limits what a run can
+take on: a plan that needs many files or crosses modules is refused.
+([`tools.py`](src/quorum/tools.py))
 
 ### Flaky tests are rerun alone, and only the known ones
 
@@ -149,7 +157,8 @@ The models run the loop in between, but they don't get the last word at either e
   and review a small change on its own.
 - **Review is where the cheaper approach breaks down.** A thorough review needs much more
   context than writing the change did: callers, neighbouring modules, how the change ripples
-  outward. Handing over the plan's files doesn't cover that.
+  outward. The models had to search their way to that context, and wasted searches cost them
+  turns and budget.
 - **A frontier model with full codebase access was the better final reviewer.** It needed far
   fewer revisions, and the time from issue to pull request was much shorter.
 - **For the issues I was working on, frontier models won.** Many were too large or complex for
@@ -171,7 +180,7 @@ quorum run --repo /path/to/repo --issue-file bug.md --dry-run
 ```
 
 Each run works on its own branch in its own git worktree, so your checkout isn't touched. Every
-model call, review round and test run is logged as JSON lines in `.quorum/runs/`. quorum won't
+model call, tool call, review round and test run is logged as JSON lines in `.quorum/runs/`. quorum won't
 start without per-token prices for every model, because the budget depends on them. The test
 gate expects a pytest command, since it reads failures from JUnit XML.
 

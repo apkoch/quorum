@@ -7,7 +7,7 @@ whatever findings are still open, and approves it, asks for a revision, or rejec
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from quorum.context import Plan
+from quorum.plan import Plan
 from quorum.review import Finding, render
 
 
