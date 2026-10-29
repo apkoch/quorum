@@ -1,0 +1,36 @@
+# The demo's settings. Its two models are scripted, and their prices are made up.
+
+max_output_tokens = 4000
+
+[budget]
+total_usd = 5.00
+plan_usd = 1.00
+
+[models.alpha]
+input_per_mtok = 0.60
+output_per_mtok = 2.20
+
+[models.beta]
+input_per_mtok = 1.20
+output_per_mtok = 6.00
+
+[plan]
+author = "alpha"
+reviewers = ["beta"]
+max_rounds = 3
+
+[implement]
+author = "alpha"
+max_attempts = 3
+
+[review]
+reviewers = ["beta", "alpha"]
+max_rounds = 3
+
+[scope]
+max_files = 4
+
+[ci]
+command = ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+flaky = ["tests/test_lookup.py::test_remote_lookup"]
+max_reruns = 2

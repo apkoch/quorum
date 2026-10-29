@@ -1,0 +1,49 @@
+# Copy to quorum.toml in the repository you point quorum at.
+
+base_branch = "main"
+max_output_tokens = 8000          # per call; also what the budget reserves for each call
+
+[budget]
+total_usd = 5.00                  # the hard cap for a run
+plan_usd = 1.00                   # the plan phase's own cap: a plan that goes nowhere costs this at most
+
+# Any OpenAI-compatible endpoint. The original runs used GLM and Qwen models on Together.ai.
+# Prices are USD per million tokens; copy them from your provider's pricing page. quorum refuses
+# to run without them, because the budget is only as accurate as they are.
+[models.a]
+id = ""                           # the provider's model id
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
+input_per_mtok = 0
+output_per_mtok = 0
+
+[models.b]
+id = ""
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
+input_per_mtok = 0
+output_per_mtok = 0
+
+[plan]
+author = "a"
+reviewers = ["b"]
+max_rounds = 3
+
+[implement]
+author = "a"
+max_attempts = 3
+
+[review]                          # the implementer makes the fixes
+reviewers = ["b", "a"]            # a reviews its own diff cold, beside b
+max_rounds = 3
+
+[scope]
+max_files = 4                     # bigger plans are refused
+module_depth = 2                  # src/pkg/x.py and src/pkg/y.py share a module; src/other doesn't
+test_dirs = ["tests"]             # exempt from the module check
+context_tokens = 24000            # the most file content any phase is handed
+
+[ci]
+command = ["python", "-m", "pytest", "-q"]   # pytest; name no test paths here (use testpaths)
+flaky = []                        # node ids, e.g. "tests/test_api.py::test_retry_after_timeout"
+max_reruns = 2
