@@ -5,9 +5,11 @@ What happens along the way:
 - the planner searches for the code, missing once on a guessed path, and finds it;
 - its first plan names a test file that doesn't exist, and the free checks send it back;
 - the revised plan is reviewed by the other model, which raises only a nit, so they agree;
-- the first test run hits a known-flaky test, which is rerun alone, and passes;
+- the module's own tests pass, so the change goes to code review;
 - code review finds the fix trims only one end of the slug (a P1), so it's fixed and re-tested;
-- the second review round agrees, and the PR description lists what's still open, and the cost.
+- the second review round agrees, so the full suite runs: it hits a known-flaky test, which is
+  rerun alone, and passes;
+- the PR description lists what's still open, and the cost.
 """
 
 import json
@@ -124,7 +126,7 @@ REVIEW_1_BETA = [
 ]
 REVIEW_1_ALPHA = [findings()]  # alpha, reviewing its own diff, misses it
 FIX = [
-    tools(("read_file", {"path": "tests/test_slugify.py"})),
+    IMPLEMENT[0],  # it may only replace files it has read in this conversation
     edits("strip", '\n\ndef test_trims_the_start():\n    assert slugify("¡Hola!") == "hola"\n'),
 ]
 REVIEW_2_BETA = [findings(NIT)]

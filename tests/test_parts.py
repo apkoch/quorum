@@ -8,9 +8,9 @@ from quorum.budget import Budget, BudgetExceeded, Price
 from quorum.ci import run_ci
 from quorum.config import ConfigError, load, resolve_command
 from quorum.llm import MalformedReply, ToolCall, Usage, extract_json
-from quorum.plan import Plan, check_plan, tracked_files
+from quorum.plan import Plan, change_tokens, check_plan, tracked_files
 from quorum.review import Finding, converge, parse_findings
-from quorum.tools import Toolbox
+from quorum.tools import MAX_OUTPUT, Toolbox, sections
 
 PRICES = {"m": Price(input_per_mtok=1.0, output_per_mtok=10.0)}
 
@@ -62,7 +62,7 @@ def plan(modify=(), create=()) -> Plan:
 
 
 def checks(repo: Path, p: Plan, **limits) -> list[str]:
-    options = dict(max_files=4, module_depth=2, test_dirs=("tests",))
+    options = dict(tokens=0, room={}, max_files=None, module_depth=2, test_dirs=("tests",))
     return [f.title for f in check_plan(p, tracked_files(repo), **{**options, **limits})]
 
 
@@ -73,6 +73,18 @@ def test_plan_checks_catch_missing_files_and_oversized_plans(repo: Path):
     ]
     assert checks(repo, plan(["slugkit/slugify.py"], ["slugkit/a.py", "slugkit/b.py"]), max_files=2)
     assert checks(repo, plan(create=["../x.py"]))[0] == "../x.py is outside the repository"
+
+
+def test_a_change_must_fit_every_model_and_file_count_alone_does_not_matter(repo: Path):
+    many = plan(["slugkit/slugify.py"], [f"slugkit/new_{i}.py" for i in range(9)])
+    room = {"big": 1_000, "small": 100}
+    assert checks(repo, many, tokens=100, room=room) == []
+    assert checks(repo, many, tokens=101, room=room) == [
+        "the change is too big for the models: ~101 tokens; small has room for 100"
+    ]
+    size = change_tokens(repo, plan(["slugkit/slugify.py", "tests/test_slugify.py"]))
+    assert size > change_tokens(repo, many) > 0  # new files have no size yet
+    assert change_tokens(repo, plan([str(repo / "slugkit/slugify.py")])) == 0  # not measured
 
 
 def test_plans_may_not_cross_modules_but_tests_are_exempt(repo: Path):
@@ -91,6 +103,24 @@ def test_a_missed_path_is_counted_and_answered_with_the_nearest_real_ones(repo: 
     out, missed = box.run(ToolCall("search", {"pattern": "def slugify"}))
     assert not missed and out.startswith("slugkit/slugify.py:4:def slugify")
     assert (box.calls, box.misses) == (3, 2)
+
+
+def test_a_long_file_is_read_in_sections_and_tracked(repo: Path):
+    text = "".join(f"line {i}\n" for i in range(1_500)) + "x" * 7_000
+    (repo / "long.py").write_text(text)
+    count = len(sections(text))
+    assert count > 2 and "".join(sections(text)) == text
+    box = Toolbox(repo)
+    for n in range(1, count + 1):
+        assert not box.fully_read("long.py")
+        out, missed = box.run(ToolCall("read_file", {"path": "./long.py", "section": str(n)}))
+        assert not missed and out.startswith(f"[section {n} of {count}]") and len(out) <= MAX_OUTPUT
+        assert "(truncated)" not in out
+    assert box.fully_read("long.py")
+    box.new_conversation()
+    assert not box.fully_read("long.py")
+    out, _ = box.run(ToolCall("read_file", {"path": "long.py", "section": "99"}))
+    assert out == f"No section 99 in long.py: it has sections 1 to {count}."
 
 
 def test_tools_stay_inside_the_repository(repo: Path):
@@ -147,3 +177,16 @@ def test_config_needs_real_prices_and_a_second_model(tmp_path: Path):
         load(bad)
     with pytest.raises(ConfigError, match="real prices"):
         load(Path(__file__).parent.parent / "quorum.example.toml")
+
+
+def test_guidelines_and_module_tests_must_be_lists(tmp_path: Path):
+    from quorum.demo import HERE
+
+    text = (HERE / "quorum.toml").read_text()
+    bad = tmp_path / "quorum.toml"
+    bad.write_text(text.replace('["Give every path in full, from the repository root."]', '"x"'))
+    with pytest.raises(ConfigError, match="guidelines must be a list"):
+        load(bad)
+    bad.write_text(text.replace('slugkit = ["tests/test_slugify.py"]', 'slugkit = "tests"'))
+    with pytest.raises(ConfigError, match="'slugkit' must be a list"):
+        load(bad)

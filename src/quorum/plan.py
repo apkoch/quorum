@@ -1,14 +1,15 @@
 """The plan, and the checks it must pass before any model reviews it.
 
 The checks cost no tokens. A plan that names a file that doesn't exist (a common result of a
-search that went wrong), touches too many files, or crosses a module boundary goes straight
-back to its author. Changes that size were beyond what this approach handled well.
+search that went wrong), is too big for a model's context window, or crosses a module boundary
+goes straight back to its author. Changes that size were beyond what this approach handled well.
 """
 
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from quorum.llm import estimate_tokens
 from quorum.review import Finding
 
 
@@ -44,11 +45,27 @@ def module_of(path: str, depth: int) -> str:
     return "/".join(PurePosixPath(path).parts[:-1][:depth]) or "."
 
 
+def modules_of(paths: tuple[str, ...], depth: int, test_dirs: tuple[str, ...]) -> list[str]:
+    """The modules these paths belong to, tests aside."""
+    code = [p for p in paths if not any(PurePosixPath(p).is_relative_to(d) for d in test_dirs)]
+    return sorted({module_of(p, depth) for p in code})
+
+
+def change_tokens(root: Path, plan: Plan) -> int:
+    """The context it takes to hold the files a plan changes. A new file's size isn't known yet,
+    so only existing ones count."""
+    inside = (p for p in map(PurePosixPath, plan.modify) if not p.is_absolute())
+    files = [root / p for p in inside if ".." not in p.parts]
+    return sum(estimate_tokens(f.read_text(errors="replace")) for f in files if f.is_file())
+
+
 def check_plan(
     plan: Plan,
     tracked: list[str],
     *,
-    max_files: int,
+    tokens: int,
+    room: dict[str, int],  # model → the tokens of a change it can hold
+    max_files: int | None,
     module_depth: int,
     test_dirs: tuple[str, ...],
 ) -> list[Finding]:
@@ -75,10 +92,13 @@ def check_plan(
             found.append(p1(f"the plan creates {path}, which already exists", file=path))
     if not plan.paths:
         found.append(p1("the plan names no files"))
-    if len(plan.paths) > max_files:
+    small = {name: limit for name, limit in room.items() if tokens > limit}
+    if small:
+        fits = ", ".join(f"{name} has room for {limit:,}" for name, limit in small.items())
+        found.append(p1(f"the change is too big for the models: ~{tokens:,} tokens; {fits}"))
+    if max_files is not None and len(plan.paths) > max_files:
         found.append(p1(f"the plan touches {len(plan.paths)} files; the limit is {max_files}"))
-    code = [p for p in plan.paths if not any(PurePosixPath(p).is_relative_to(d) for d in test_dirs)]
-    modules = sorted({module_of(p, module_depth) for p in code})
+    modules = modules_of(plan.paths, module_depth, test_dirs)
     if len(modules) > 1:
         found.append(p1("the plan crosses module boundaries: " + ", ".join(modules)))
     return found

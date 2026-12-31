@@ -5,7 +5,7 @@ import json
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -34,6 +34,20 @@ class Issue:
         return cls(data["number"], data["title"], data["body"] or "")
 
     @classmethod
+    def backlog(cls, repo: Path, limit: int, label: str | None = None) -> list["Issue"]:
+        """The repository's open issues, newest first."""
+        shown = subprocess.run(
+            ["gh", "issue", "list", "--state", "open", "--limit", str(limit)]
+            + ["--json", "number,title,body"]
+            + (["--label", label] if label else []),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return [cls(i["number"], i["title"], i["body"] or "") for i in json.loads(shown)]
+
+    @classmethod
     def from_file(cls, path: Path) -> "Issue":
         title, _, body = path.read_text().partition("\n")
         return cls(0, title.lstrip("# ").strip(), body.strip())
@@ -52,6 +66,11 @@ class Workspace:
         path = Path(tempfile.mkdtemp(prefix="quorum-")) / "tree"
         git("worktree", "add", "--quiet", "-b", branch, str(path), base, cwd=repo)
         return cls(repo, path, branch, base)
+
+    def rename(self, branch: str) -> "Workspace":
+        """The same worktree on a renamed branch, once triage has settled which issue it's for."""
+        git("branch", "-m", branch, cwd=self.path)
+        return replace(self, branch=branch)
 
     def write(self, files: dict[str, str]) -> None:
         for rel, text in files.items():
