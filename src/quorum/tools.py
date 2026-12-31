@@ -4,6 +4,9 @@ search the code. Every call is confined to the run's worktree.
 Searching is where cheaper models waste turns: they ask for files that don't exist, or look in
 the wrong directory. Each turn costs tokens, and turns are capped per phase, so a miss here is
 counted, and it answers with the nearest real paths instead of a bare "not found".
+
+A long file is read in sections. The toolbox keeps track of which ones a conversation has seen,
+because the implementer replaces whole files: what it never read, it would silently delete.
 """
 
 import difflib
@@ -14,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from quorum.llm import ToolCall
 
 MAX_OUTPUT = 6_000  # characters a tool result may hand back
+SECTION = MAX_OUTPUT - 500  # of a file; the rest is room for the line that says which section
 
 
 def spec(name: str, description: str, **params: str) -> dict:
@@ -33,7 +37,12 @@ def spec(name: str, description: str, **params: str) -> dict:
 
 SPECS = [
     spec("list_files", "List the files under a directory.", path="Directory; '.' for the root."),
-    spec("read_file", "Read a whole file.", path="File path from the repository root."),
+    spec(
+        "read_file",
+        "Read a file. A long one comes in numbered sections; the first line says how many.",
+        path="File path from the repository root.",
+        section="Which section of a long file to read; default 1.",
+    ),
     spec(
         "search",
         "Search the code with a regular expression; returns path:line:text.",
@@ -43,12 +52,33 @@ SPECS = [
 ]
 
 
+def sections(text: str) -> list[str]:
+    """The text in pieces that fit in a tool result, split between lines where possible."""
+    pieces = [""]
+    for line in text.splitlines(keepends=True):
+        for i in range(0, len(line), SECTION):
+            part = line[i : i + SECTION]
+            if len(pieces[-1]) + len(part) > SECTION:
+                pieces.append("")
+            pieces[-1] += part
+    return pieces
+
+
 @dataclass
 class Toolbox:
     root: Path
     calls: int = 0
     misses: int = 0  # files or directories asked for that don't exist
     missed: list[str] = field(default_factory=list)
+    seen: dict[str, set[int]] = field(default_factory=dict)  # file → sections read
+
+    def new_conversation(self) -> None:
+        """A model knows only what it read in this conversation."""
+        self.seen.clear()
+
+    def fully_read(self, path: str) -> bool:
+        count = len(sections((self.root / path).read_text(errors="replace")))
+        return self.seen.get(path, set()) >= set(range(1, count + 1))
 
     def files(self) -> list[str]:
         listed = subprocess.run(
@@ -69,7 +99,7 @@ class Toolbox:
         if call.name == "list_files":
             out = self.list_files(path)
         elif call.name == "read_file":
-            out = self.read_file(path)
+            out = self.read_file(str(PurePosixPath(path)), call.arguments.get("section") or 1)
         elif call.name == "search":
             out = self.search(str(call.arguments.get("pattern", "")), path)
         else:
@@ -99,11 +129,21 @@ class Toolbox:
             return self.miss(path, f"No directory {path}.{self.nearest(path, dirs)}")
         return "\n".join(inside)
 
-    def read_file(self, path: str) -> str | tuple[str, bool]:
+    def read_file(self, path: str, section: object = 1) -> str | tuple[str, bool]:
         target = self.root / path
         if not target.is_file():
             return self.miss(path, f"No file {path}.{self.nearest(path, self.files())}")
-        return target.read_text(errors="replace")
+        pieces = sections(target.read_text(errors="replace"))
+        try:
+            number = int(str(section))
+        except ValueError:
+            number = 0
+        if not 1 <= number <= len(pieces):
+            return f"No section {section} in {path}: it has sections 1 to {len(pieces)}."
+        self.seen.setdefault(path, set()).add(number)
+        if len(pieces) == 1:
+            return pieces[0]
+        return f"[section {number} of {len(pieces)}]\n{pieces[number - 1]}"
 
     def search(self, pattern: str, path: str) -> str | tuple[str, bool]:
         if path != "." and not (self.root / path).exists():

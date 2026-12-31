@@ -20,7 +20,9 @@ class Price:
 
 
 class BudgetExceeded(Exception):
-    pass
+    def __init__(self, message: str, whole_run: bool):
+        super().__init__(message)
+        self.whole_run = whole_run  # False if it was only a phase's own cap
 
 
 @dataclass
@@ -49,7 +51,8 @@ class Budget:
         if worst > left:
             raise BudgetExceeded(
                 f"{phase}: the next {model} call could cost up to ${worst:.4f}, "
-                f"and only ${max(left, 0):.4f} is left in the {which}"
+                f"and only ${max(left, 0):.4f} is left in the {which}",
+                whole_run=which == "run budget",
             )
 
     def charge(self, phase: str, model: str, usage: Usage) -> float:

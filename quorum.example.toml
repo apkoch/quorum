@@ -1,9 +1,10 @@
 # Copy to quorum.toml in the repository you point quorum at.
 
 base_branch = "main"
-max_output_tokens = 8000          # per call; also what the budget reserves for each call
+max_output_tokens = 8000          # per call, and reserved from the budget for each; a change must fit in it
 
 [budget]
+triage_usd = 0.50                 # triage's own cap, spent from the run's total
 total_usd = 5.00                  # the hard cap for a run
 plan_usd = 1.00                   # the plan phase's own cap: a plan that goes nowhere costs this at most
 
@@ -16,6 +17,10 @@ base_url = "https://api.together.xyz/v1"
 api_key_env = "TOGETHER_API_KEY"
 input_per_mtok = 0
 output_per_mtok = 0
+context_tokens = 0                # its context window; limits how big a change it can take
+guidelines = [                    # optional: added to this model's prompts, for mistakes it repeats
+  # "Give every path in full, from the repository root.",
+]
 
 [models.b]
 id = ""
@@ -23,6 +28,13 @@ base_url = "https://api.together.xyz/v1"
 api_key_env = "TOGETHER_API_KEY"
 input_per_mtok = 0
 output_per_mtok = 0
+context_tokens = 0                # its context window; limits how big a change it can take
+
+[triage]                          # quorum triage, and quorum run --next
+author = "a"
+turns = 10                        # one conversation covers the whole backlog
+limit = 30                        # open issues to consider
+min_runs = 3                      # similar past runs needed before their cost counts
 
 [plan]
 author = "a"
@@ -41,7 +53,9 @@ max_rounds = 3
 turns = 10                        # review looks wider, so it gets more
 
 [scope]
-max_files = 4                     # bigger plans are refused
+context_share = 0.5               # of the smallest window, for the files a change touches; the
+                                  # rest is for searches, the conversation and the answer
+# max_files = 8                   # optional: also refuse plans that touch more files than this
 module_depth = 2                  # src/pkg/x.py and src/pkg/y.py share a module; src/other doesn't
 test_dirs = ["tests"]             # exempt from the module check
 
@@ -49,3 +63,8 @@ test_dirs = ["tests"]             # exempt from the module check
 command = ["python", "-m", "pytest", "-q"]   # pytest; name no test paths here (use testpaths)
 flaky = []                        # node ids, e.g. "tests/test_api.py::test_retry_after_timeout"
 max_reruns = 2
+
+# Each module's own tests, which must pass before code review. The full suite runs before the pull
+# request. A module that isn't listed runs the full suite both times.
+[ci.module_tests]
+# "src/pkg" = ["tests/pkg"]       # module names follow scope.module_depth
